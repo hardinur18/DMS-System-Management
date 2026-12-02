@@ -10985,14 +10985,6 @@ function EmployeesPage({
 
     try {
       await extendEmployeeContract(contractExtensionRow, values)
-      await writeAuditLog("Extend employee contract", "employees", contractExtensionRow.id, {
-        employee_code: contractExtensionRow.employeeCode,
-        full_name: contractExtensionRow.fullName,
-        previous_start_date: contractExtensionRow.contractStartDate || null,
-        previous_end_date: contractExtensionRow.contractEndDate || null,
-        new_start_date: values.newStartDate,
-        new_end_date: values.newEndDate,
-      }).catch(() => {})
       setContractExtensionRow(null)
       const data = await fetchRows()
       const nextRow = data?.rows.find((row) => row.id === contractExtensionRow.id) || null
