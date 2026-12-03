@@ -1197,6 +1197,7 @@ interface BiofingerData {
   commandLoadError?: string
   employees: BiofingerEmployeeOption[]
   workLocations: BiofingerWorkLocationOption[]
+  pipelineHealth: BiofingerPipelineHealth | null
 }
 
 interface BiofingerConversionSummary {
@@ -1208,8 +1209,22 @@ interface BiofingerConversionSummary {
   employeesRefreshed: number
 }
 
+interface BiofingerPipelineHealth {
+  status: "healthy" | "stalled" | "error"
+  mappedEvents: number
+  stalledMappedEvents: number
+  oldestMappedAt: string
+  pendingEvents: number
+  errorEvents: number
+  payrollQueue: number
+  payrollQueueFailed: number
+  lastSucceededAt: string
+  lastError: string
+  consecutiveFailures: number
+}
+
 function createEmptyBiofingerData(): BiofingerData {
-  return { schemaReady: true, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [] }
+  return { schemaReady: true, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [], pipelineHealth: null }
 }
 
 let biofingerSelectedDeviceCache = ""
@@ -6200,6 +6215,25 @@ function mapBiofingerConversionSummary(row: Record<string, unknown> | null | und
   }
 }
 
+function mapBiofingerPipelineHealth(value: unknown): BiofingerPipelineHealth | null {
+  const row = getPlainRecord(value)
+  if (!Object.keys(row).length) return null
+
+  return {
+    status: row.status === "error" ? "error" : row.status === "stalled" ? "stalled" : "healthy",
+    mappedEvents: Number(row.mapped_events || 0),
+    stalledMappedEvents: Number(row.stalled_mapped_events || 0),
+    oldestMappedAt: String(row.oldest_mapped_at || ""),
+    pendingEvents: Number(row.pending_events || 0),
+    errorEvents: Number(row.error_events || 0),
+    payrollQueue: Number(row.payroll_queue || 0),
+    payrollQueueFailed: Number(row.payroll_queue_failed || 0),
+    lastSucceededAt: String(row.last_succeeded_at || ""),
+    lastError: String(row.last_error || ""),
+    consecutiveFailures: Number(row.consecutive_failures || 0),
+  }
+}
+
 function createEmptyBiofingerEventSummary(attendanceDeviceId = ""): BiofingerEventSummaryRow {
   return {
     attendanceDeviceId,
@@ -6597,6 +6631,7 @@ async function loadBiofingerData(): Promise<BiofingerData> {
     .order("device_event_at", { ascending: false })
     .limit(200)
   const eventSummaryQuery = supabase.rpc("get_biofinger_attendance_event_summary")
+  const pipelineHealthQuery = supabase.rpc("get_biofinger_pipeline_health")
   const commandsQuery = supabase
     .from("biofinger_device_commands")
     .select("id, attendance_device_id, request_no, command_type, status, attempts, max_attempts, response_code, last_error, requested_at, sent_at, responded_at, expires_at")
@@ -6613,25 +6648,26 @@ async function loadBiofingerData(): Promise<BiofingerData> {
     .order("sort_order", { ascending: true })
     .order("code", { ascending: true })
 
-  const [devicesResult, linksResult, employeesResult, workLocationsResult, eventsResult, eventSummaryResult, commandsResult] = await Promise.all([
+  const [devicesResult, linksResult, employeesResult, workLocationsResult, eventsResult, eventSummaryResult, pipelineHealthResult, commandsResult] = await Promise.all([
     devicesQuery,
     linksQuery,
     employeesQuery,
     workLocationsQuery,
     eventsQuery,
     eventSummaryQuery,
+    pipelineHealthQuery,
     commandsQuery,
   ])
 
   const biofingerSchemaError = devicesResult.error || linksResult.error
   if (biofingerSchemaError) {
     if (isMissingBiofingerSchema(biofingerSchemaError)) {
-      return { schemaReady: false, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [] }
+      return { schemaReady: false, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [], pipelineHealth: null }
     }
     throw biofingerSchemaError
   }
   if (eventsResult.error && isMissingBiofingerSchema(eventsResult.error)) {
-    return { schemaReady: false, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [] }
+    return { schemaReady: false, devices: [], links: [], events: [], eventCount: 0, eventSummary: [], commands: [], employees: [], workLocations: [], pipelineHealth: null }
   }
   if (employeesResult.error) throw employeesResult.error
   if (workLocationsResult.error) throw workLocationsResult.error
@@ -6711,6 +6747,7 @@ async function loadBiofingerData(): Promise<BiofingerData> {
     : ((eventSummaryResult.data || []) as Array<Record<string, unknown>>).map((row) => mapBiofingerEventSummary(row))
   const totalEventSummary = sumBiofingerEventSummaries(eventSummary)
   const eventCount = totalEventSummary.totalEvents || eventsResult.count || events.length
+  const pipelineHealth = pipelineHealthResult.error ? null : mapBiofingerPipelineHealth(pipelineHealthResult.data)
 
   return {
     schemaReady: true,
@@ -6726,6 +6763,7 @@ async function loadBiofingerData(): Promise<BiofingerData> {
     commandLoadError,
     employees,
     workLocations,
+    pipelineHealth,
   }
 }
 
@@ -12730,6 +12768,17 @@ function BiofingerPage({ activeView, profile, onOpenGuide }: { activeView: ViewI
   }, [])
 
   useEffect(() => {
+    if (loading) return
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState !== "visible" || converting || syncingUsers) return
+      void refreshData()
+    }, 60_000)
+
+    return () => window.clearInterval(intervalId)
+  }, [converting, loading, refreshData, syncingUsers])
+
+  useEffect(() => {
     biofingerSelectedDeviceCache = selectedDeviceId
   }, [selectedDeviceId])
 
@@ -12824,6 +12873,15 @@ function BiofingerPage({ activeView, profile, onOpenGuide }: { activeView: ViewI
   const rawEventErrorMessage = data.eventLoadError || ""
   const eventSummaryWarning = data.eventSummaryLoadError || ""
   const eventSummaryIsFallback = data.eventSummaryIsFallback === true
+  const pipelineHealth = data.pipelineHealth
+  const pipelineWarningTitle = pipelineHealth?.status === "error"
+    ? "Pipeline Biofinger perlu perhatian"
+    : "Event Biofinger sedang mengantre"
+  const pipelineWarningDescription = pipelineHealth
+    ? pipelineHealth.status === "error"
+      ? `${formatNumber(pipelineHealth.errorEvents)} event error / ${formatNumber(pipelineHealth.payrollQueueFailed)} refresh payroll gagal.${pipelineHealth.lastError ? ` ${pipelineHealth.lastError}` : ""}`
+      : `${formatNumber(pipelineHealth.stalledMappedEvents)} event mapped tertahan lebih dari 5 menit. Sistem akan mencoba ulang otomatis per batch.${pipelineHealth.oldestMappedAt ? ` Antrean tertua ${formatBiofingerDateTime(pipelineHealth.oldestMappedAt, "-")}.` : ""}`
+    : ""
   const syncSteps = [
     {
       label: "Baca Mesin",
@@ -13267,6 +13325,17 @@ function BiofingerPage({ activeView, profile, onOpenGuide }: { activeView: ViewI
           {!biofingerDataLoading && eventSummaryWarning && (
             <OperationalTableCard>
               <TableState title="Ringkasan event memakai fallback sample" description={eventSummaryWarning} icon={AlertTriangle} tone="warning" />
+            </OperationalTableCard>
+          )}
+
+          {!biofingerDataLoading && pipelineHealth && pipelineHealth.status !== "healthy" && (
+            <OperationalTableCard>
+              <TableState
+                title={pipelineWarningTitle}
+                description={pipelineWarningDescription}
+                icon={AlertTriangle}
+                tone={pipelineHealth.status === "error" ? "danger" : "warning"}
+              />
             </OperationalTableCard>
           )}
 
